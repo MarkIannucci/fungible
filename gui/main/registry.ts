@@ -97,6 +97,7 @@ import { applyCategoriesToAll } from '../../core/categorize.js';
 import { loadProfile, saveProfile, householdMembers } from '../../core/profile.js';
 import { syncAll, deleteSyncCursor } from '../../core/sync.js';
 import { setSyncResult, mergeSyncResult, getSyncFailures } from '../../core/sync-status.js';
+import { getItemHealth, getAllItemHealth } from '../../core/plaid-health.js';
 import { loadHistory, deleteHistoryEntry, CANVAS_SPEC_PATH } from '../../core/canvas-history.js';
 import type { CanvasSpec } from '../../core/canvas-spec.js';
 import { writeEnvFile, type EnvUpdates } from '../../core/env-file.js';
@@ -247,6 +248,14 @@ export const registry = {
     // Initial hydration for a renderer that mounts after a background sync failed.
     getStatus: async () => getSyncFailures(),
     getLastSyncedAt,
+  },
+  // Plaid's own view of each connection (core/item-health.ts), which is a
+  // different question from `sync` above: sync is fungible ↔ Plaid, this is
+  // Plaid ↔ the bank. Kept out of the `sync` namespace so the two can't be
+  // mistaken for each other at the call site.
+  links: {
+    getItemHealth,
+    getAllItemHealth,
   },
   config: {
     writeEnv: async (updates: EnvUpdates): Promise<{ written: string[] }> => {

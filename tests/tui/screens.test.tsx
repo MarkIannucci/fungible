@@ -31,6 +31,8 @@ import { Rules } from '../../tui/Rules.js';
 import { Accounts, extractLinkUrl } from '../../tui/Accounts.js';
 import * as accountsApi from '../../core/accounts.js';
 import * as refreshApi from '../../core/transactions-refresh.js';
+import * as healthApi from '../../core/plaid-health.js';
+import type { ItemHealth } from '../../core/item-health.js';
 import * as syncApi from '../../core/sync.js';
 import * as dedupApi from '../../core/dedup.js';
 import { Health } from '../../tui/Health.js';
@@ -2186,6 +2188,101 @@ describe('Accounts', () => {
       // It moved to the Links tab; the accounts hint must not still advertise it.
       expect(flat(r)).not.toContain('update link');
       expect(flat(r)).not.toContain('repair link');
+    });
+
+    // ── Plaid health ([h]) ────────────────────────────────────────────────────
+    // Plaid's own extraction status (/item/get), which is a different question
+    // from the sync column beside it: that one is this app talking to Plaid.
+    describe('Plaid health ([h])', () => {
+      /** An ItemHealth, healthy unless overridden. */
+      function health(over: Partial<ItemHealth> = {}): ItemHealth {
+        return {
+          itemId: 'item-a', state: 'ok',
+          lastSuccessfulUpdate: Date.now() - 2 * 3600_000, lastFailedUpdate: null,
+          lastWebhookAt: null, lastWebhookCode: null,
+          errorCode: null, errorMessage: null,
+          updateType: 'background', consentExpiresAt: null, fetchError: null,
+          ...over,
+        };
+      }
+
+      async function linkedItem() {
+        await addItem('item-a', 'Chase', Date.now());
+        await addAccount('acct-1', 'item-a');
+      }
+
+      it('reads Plaid’s status on opening the Links view', async () => {
+        await linkedItem();
+        const spy = vi.spyOn(healthApi, 'getAllItemHealth').mockResolvedValue([health()]);
+
+        const r = accounts();
+        await tabTo(r, 'links');
+
+        await waitFor(() => expect(flat(r)).toContain('Plaid ↔ bank'));
+        await waitFor(() => expect(flat(r)).toMatch(/updated/));
+        expect(spy).toHaveBeenCalledWith(['item-a']);
+      });
+
+      // A round trip to Plaid per connection: nothing pays for it until the view
+      // that shows it is actually open.
+      it('does not ask Plaid while the Accounts view is showing', async () => {
+        await linkedItem();
+        const spy = vi.spyOn(healthApi, 'getAllItemHealth').mockResolvedValue([health()]);
+
+        const r = accounts();
+        await waitFor(() => expect(flat(r)).toContain('acct-1'));
+
+        expect(spy).not.toHaveBeenCalled();
+      });
+
+      // The case the column exists for: our sync looks clean, Plaid's is broken.
+      it('spells out a standing item error under the list', async () => {
+        await linkedItem();
+        vi.spyOn(healthApi, 'getAllItemHealth').mockResolvedValue([
+          health({ state: 'error', errorCode: 'ITEM_LOGIN_REQUIRED', errorMessage: null }),
+        ]);
+
+        const r = accounts();
+        await tabTo(r, 'links');
+
+        await waitFor(() => expect(flat(r)).toContain('login required at your bank'));
+        // …while the row's sync column still reports a recent, clean sync.
+        expect(flat(r)).toContain('synced');
+      });
+
+      it('[h] re-checks with Plaid', async () => {
+        await linkedItem();
+        const spy = vi.spyOn(healthApi, 'getAllItemHealth').mockResolvedValue([health()]);
+
+        const r = accounts();
+        await tabTo(r, 'links');
+        await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+        r.stdin.write('h');
+
+        await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+      });
+
+      it('advertises [h] on the Links view', async () => {
+        await linkedItem();
+        vi.spyOn(healthApi, 'getAllItemHealth').mockResolvedValue([health()]);
+
+        const r = accounts({ showHints: true });
+        await tabTo(r, 'links');
+
+        expect(flat(r)).toContain('[h] check Plaid');
+      });
+
+      it('says why the health is missing rather than showing a bare glyph', async () => {
+        await linkedItem();
+        vi.spyOn(healthApi, 'getAllItemHealth').mockResolvedValue([
+          health({ state: 'unavailable', fetchError: 'Plaid is not configured' }),
+        ]);
+
+        const r = accounts();
+        await tabTo(r, 'links');
+
+        await waitFor(() => expect(flat(r)).toContain('Plaid is not configured'));
+      });
     });
 
     // ── Refresh ([r]) ─────────────────────────────────────────────────────────

@@ -191,12 +191,26 @@ single connection can back many accounts.
 | `u` | Update link — update creds for link, keeping its accounts and transactions |
 | `d` | Delete sync cursor — re-download this connection's full history (free) |
 | `r` | Refresh — ask this bank for new transactions now (Plaid charges) |
+| `h` | Re-check Plaid's own status for every connection (free) |
 | `s` | Force sync (bypasses 15-min cooldown) |
 
 `[u]` runs Plaid in update mode, which re-authorizes the existing connection in
 place. Use it when a connection shows ⚠ sync failed because its login expired.
 It does not create new accounts or re-download transactions, and it cannot widen
 the history window — that is fixed when the connection is first created.
+
+Each row also carries a **Plaid ↔ bank** health glyph, with the selected
+connection's reading spelled out under the list. This is Plaid's own extraction
+status, read from `/item/get` — the same data as the Item Debugger in the Plaid
+dashboard — and it answers a different question from the sync column beside it.
+That column is *this app* talking to Plaid; the glyph is *Plaid* talking to your
+bank. A connection whose login expired keeps reporting clean syncs here, because
+`/transactions/sync` goes on returning an empty change list, so the glyph is
+often the only warning that a link has quietly stopped updating. `✓` updated
+recently, `◷` nothing successful in over three days, `⚠` the last attempt failed
+or the item has a standing error (`[u]` is the fix for a login error), `·`
+nothing on record. It refreshes on entering the tab, and `[h]` re-checks — Plaid
+does not meter `/item/get`, so it is free.
 
 `[d]` and `[r]` both go after missing transactions, but they fix different
 causes, and only one of them costs money.

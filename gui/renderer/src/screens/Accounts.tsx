@@ -10,6 +10,7 @@ import { SUBTYPE_DISPLAY, ACCOUNT_TYPES, SUBTYPES, MONTHS } from '../constants.j
 import { useScreenKeys } from '../hooks/useScreenKeys.js';
 import { KeyHints } from '../components/KeyHints.js';
 import { fmtTimeAgo, fmtSyncedAt } from '../../../../core/fmt.js';
+import { describeItemHealth, type ItemHealth } from '../../../../core/item-health.js';
 import styles from './Accounts.module.css';
 
 type Tab = 'accounts' | 'links' | 'add-data' | 'dupes';
@@ -26,6 +27,46 @@ function fmtDate(d: string | null): string {
   if (!d) return 'never';
   const dt = new Date(d + 'T12:00:00');
   return `${MONTHS[dt.getMonth()]} ${dt.getDate()}`;
+}
+
+/** Colour + icon per health state. 'unknown'/'unavailable' stay dim: neither is
+ *  a problem the user can act on, and badging them red would cry wolf. */
+const HEALTH_STYLE: Record<ItemHealth['state'], { cls: string; icon: string }> = {
+  ok: { cls: 'pos', icon: '✓' },
+  stale: { cls: 'warn', icon: '◷' },
+  degraded: { cls: 'neg', icon: '⚠' },
+  error: { cls: 'neg', icon: '⚠' },
+  unknown: { cls: 'dim', icon: '·' },
+  unavailable: { cls: 'dim', icon: '·' },
+};
+
+/**
+ * Plaid's own health for one connection. `undefined` means the fetch is still in
+ * flight — the column lands a beat after the rest of the row, since it costs a
+ * round trip to Plaid per connection.
+ *
+ * The row shows one line; the detail (both timestamps, the raw error code, the
+ * last webhook) goes in the tooltip, where it's there for whoever is diagnosing
+ * a specific link and out of the way for everyone else.
+ */
+function PlaidHealthCell({ h, loading }: { h: ItemHealth | undefined; loading: boolean }) {
+  if (!h) return <td className="dim">{loading ? 'checking…' : '—'}</td>;
+  const { cls, icon } = HEALTH_STYLE[h.state];
+  const detail = [
+    h.lastSuccessfulUpdate !== null
+      ? `Plaid last reached the bank ${fmtSyncedAt(h.lastSuccessfulUpdate)}`
+      : 'Plaid has no successful update on record for this connection',
+    h.lastFailedUpdate !== null ? `last failed attempt ${fmtSyncedAt(h.lastFailedUpdate)}` : null,
+    h.errorCode ? `${h.errorCode}${h.errorMessage ? `: ${h.errorMessage}` : ''}` : null,
+    // Worth calling out: no amount of syncing will refresh an item in this mode.
+    h.updateType === 'user_present_required' ? 'this connection only updates while you are in Plaid Link' : null,
+    h.lastWebhookCode ? `last webhook ${h.lastWebhookCode} ${fmtSyncedAt(h.lastWebhookAt)}` : null,
+  ].filter(Boolean).join('  ·  ');
+  return (
+    <td title={detail}>
+      <span className={cls}>{icon} {describeItemHealth(h)}</span>
+    </td>
+  );
 }
 
 export function Accounts() {
@@ -57,6 +98,10 @@ export function Accounts() {
   const [undoImp, setUndoImp] = useState<ImportRow | null>(null);
   const [moveImp, setMoveImp] = useState<ImportRow | null>(null);
   const [syncing, setSyncing] = useState(false);
+  // Plaid's own health per item, keyed by item_id. Fetched lazily — one network
+  // round trip per connection, so only when the Links tab is actually open.
+  const [health, setHealth] = useState<Record<string, ItemHealth>>({});
+  const [healthLoading, setHealthLoading] = useState(false);
   const plaidConfigured = useQuery(() => api.plaid.isConfigured(), []) ?? false;
   // Item ids that failed the most recent sync (from either the startup or the
   // user-triggered path), pushed from main — used to badge account rows.
@@ -113,6 +158,31 @@ export function Accounts() {
       setSyncing(false);
     }
   }
+
+  /** Ask Plaid how each connection is doing. Per-item failures come back inside
+   *  the row (state 'unavailable'), so only a bridge-level failure lands here. */
+  async function loadHealth(ids: string[]) {
+    if (ids.length === 0) return;
+    setHealthLoading(true);
+    try {
+      const rows = await api.links.getAllItemHealth(ids);
+      setHealth(Object.fromEntries(rows.map((r) => [r.itemId, r])));
+    } catch {
+      showStatus("Couldn't reach Plaid to check connection health", 5000);
+    } finally {
+      setHealthLoading(false);
+    }
+  }
+
+  // Fetch on entering the Links tab and whenever the set of connections changes.
+  // Keyed on the joined ids rather than `items` itself: useQuery hands back a new
+  // array object on every refetch, which would re-fire this on every reload.
+  const itemKey = items.map((i) => i.item_id).join(',');
+  useEffect(() => {
+    if (tab !== 'links' || itemKey === '') return;
+    void loadHealth(itemKey.split(','));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, itemKey]);
 
   const TABS: Tab[] = ['accounts', 'links', 'add-data', 'dupes'];
   useScreenKeys({
@@ -246,7 +316,14 @@ export function Accounts() {
                   <th className={styles.th}>Institution</th>
                   <th className={styles.th}>Accounts</th>
                   <th className={styles.th}>History window</th>
+                  {/* Two different questions, deliberately side by side: "Status"
+                      is fungible ↔ Plaid (our last /transactions/sync), "Plaid ↔
+                      bank" is what Plaid's own Item Debugger reports. A link can
+                      look perfectly synced here and be broken there. */}
                   <th className={styles.th}>Status</th>
+                  <th className={styles.th} title="Plaid's own view of this connection, from /item/get — the same data as the Item Debugger in the Plaid dashboard">
+                    Plaid ↔ bank
+                  </th>
                   <th className={styles.th} />
                 </tr>
               </thead>
@@ -276,6 +353,7 @@ export function Accounts() {
                         <span className="warn">never synced</span>
                       )}
                     </td>
+                    <PlaidHealthCell h={health[item.item_id]} loading={healthLoading} />
                     <td className={styles.tdActions}>
                       <button
                         className={styles.rowBtn}
@@ -301,6 +379,22 @@ export function Accounts() {
                 ))}
               </tbody>
             </table>
+          )}
+          {items.length > 0 && (
+            <div className={styles.rowActions}>
+              <button
+                className={styles.rowBtn}
+                disabled={healthLoading}
+                title="Re-read each connection's status from Plaid (free — /item/get is not metered)"
+                onClick={() => void loadHealth(items.map((i) => i.item_id))}
+              >
+                {healthLoading ? 'checking…' : '⟳ re-check with Plaid'}
+              </button>
+              <span className="dim">
+                “Plaid ↔ bank” is Plaid's own extraction status. A connection can be synced here and
+                still be failing there — that's the case “update link” fixes.
+              </span>
+            </div>
           )}
         </section>
       )}

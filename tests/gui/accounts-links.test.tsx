@@ -15,6 +15,7 @@ vi.mock('../../core/db.js', async () => {
 // instead of mocked away.
 vi.mock('../../core/plaid.js', () => ({
   getPlaidClient: vi.fn(),
+  isPlaidConfigured: vi.fn(() => true),
   plaidErrorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
 }));
 
@@ -32,8 +33,31 @@ function mockPlaid(added: object[] = []) {
   vi.mocked(getPlaidClient).mockReturnValue({
     transactionsSync,
     accountsGet: vi.fn().mockResolvedValue({ data: { accounts: [] } }),
+    itemGet: vi.fn().mockResolvedValue(itemGetResponse()),
   } as never);
   return transactionsSync;
+}
+
+/** An /item/get response, healthy unless overridden. */
+function itemGetResponse(over: { status?: unknown; item?: object } = {}) {
+  return {
+    data: {
+      item: { item_id: 'item-a', error: null, update_type: 'background', consent_expiration_time: null, ...over.item },
+      status: 'status' in over
+        ? over.status
+        : { transactions: { last_successful_update: new Date().toISOString(), last_failed_update: null }, last_webhook: null },
+    },
+  };
+}
+
+/** Stubs only /item/get, for the health column's own tests. Returns the spy so a
+ *  test can count the calls a re-check makes. */
+function mockItemGet(response: unknown | Error = itemGetResponse()) {
+  const itemGet = response instanceof Error
+    ? vi.fn().mockRejectedValue(response)
+    : vi.fn().mockResolvedValue(response);
+  vi.mocked(getPlaidClient).mockReturnValue({ itemGet } as never);
+  return itemGet;
 }
 
 const tx = (id: string) => ({
@@ -107,6 +131,74 @@ describe('GUI Accounts — Links tab', () => {
     await links();
     await waitFor(() => expect(screen.getByText('Chase')).toBeTruthy());
     expect(screen.queryByText(/sync cursor cleared/)).toBeNull();
+  });
+
+  // Plaid's own extraction status, from /item/get — the thing the sync column
+  // beside it cannot tell you.
+  describe('Plaid ↔ bank health', () => {
+    it('reads each connection’s health from Plaid on opening the tab', async () => {
+      await seedSyncedItem();
+      const itemGet = mockItemGet();
+      await links();
+
+      await waitFor(() => expect(screen.getByText(/updated/)).toBeTruthy());
+      expect(itemGet).toHaveBeenCalledTimes(1);
+    });
+
+    // The whole reason the column exists: our sync is fine, Plaid's is not.
+    it('surfaces a standing item error on a connection that syncs cleanly', async () => {
+      await seedSyncedItem();
+      mockItemGet(itemGetResponse({
+        item: {
+          error: {
+            error_type: 'ITEM_ERROR', error_code: 'ITEM_LOGIN_REQUIRED',
+            error_message: 'the login details of this item have changed', display_message: null,
+          },
+        },
+      }));
+      await links();
+
+      await waitFor(() => expect(screen.getByText(/login required at your bank/)).toBeTruthy());
+      // …while the sync column still reports a clean, recent sync.
+      const row = screen.getByText('Chase').closest('tr')!;
+      expect(row.textContent).toContain('synced');
+    });
+
+    it('flags an extraction that failed after the last success', async () => {
+      await seedSyncedItem();
+      mockItemGet(itemGetResponse({
+        status: {
+          transactions: {
+            last_successful_update: new Date(Date.now() - 36 * 3600_000).toISOString(),
+            last_failed_update: new Date(Date.now() - 2 * 3600_000).toISOString(),
+          },
+          last_webhook: null,
+        },
+      }));
+      await links();
+
+      await waitFor(() => expect(screen.getByText(/last attempt failed/)).toBeTruthy());
+    });
+
+    it('renders a row whose health could not be read rather than dropping it', async () => {
+      await seedSyncedItem();
+      mockItemGet(new Error('INSTITUTION_DOWN'));
+      await links();
+
+      await waitFor(() => expect(screen.getByText(/INSTITUTION_DOWN/)).toBeTruthy());
+      expect(screen.getByText('Chase')).toBeTruthy();
+    });
+
+    it('re-checks with Plaid on demand', async () => {
+      await seedSyncedItem();
+      const itemGet = mockItemGet();
+      await links();
+      await waitFor(() => expect(itemGet).toHaveBeenCalledTimes(1));
+
+      await userEvent.click(screen.getByRole('button', { name: /re-check with Plaid/ }));
+
+      await waitFor(() => expect(itemGet).toHaveBeenCalledTimes(2));
+    });
   });
 
   describe('delete sync cursor', () => {

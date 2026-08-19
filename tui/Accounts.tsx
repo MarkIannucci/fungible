@@ -10,6 +10,8 @@ import {
   POLL_DELAYS_MS, type RefreshProgress,
 } from '../core/transactions-refresh.js';
 import { plaidErrorMessage } from '../core/plaid.js';
+import { getAllItemHealth } from '../core/plaid-health.js';
+import { describeItemHealth, type ItemHealth } from '../core/item-health.js';
 import { useSyncStatus } from './SyncStatusContext.js';
 import { getCsvPlaidDupeCandidates, type DupePair } from '../core/dedup.js';
 import { parseCSV, parseDate } from '../core/csv.js';
@@ -87,6 +89,46 @@ function fmtDate(d: string | null): string {
   if (!d) return 'never';
   const dt = new Date(d + 'T12:00:00');
   return `${MONTHS[dt.getMonth()]} ${dt.getDate()}`;
+}
+
+/** Colour + glyph per Plaid health state. 'unknown' and 'unavailable' stay dim:
+ *  neither is something the user can act on, and badging them would cry wolf. */
+const HEALTH_GLYPH: Record<ItemHealth['state'], { glyph: string; color?: string; dim?: boolean }> = {
+  ok:          { glyph: '✓', color: C_POSITIVE },
+  stale:       { glyph: '◷', color: C_WARNING },
+  degraded:    { glyph: '⚠', color: C_NEGATIVE },
+  error:       { glyph: '⚠', color: C_NEGATIVE },
+  unknown:     { glyph: '·', dim: true },
+  unavailable: { glyph: '·', dim: true },
+};
+
+/** One row's Plaid-side health, as a single glyph. `undefined` means the fetch
+ *  is still in flight — the column lands a beat after the rest of the list. */
+function HealthGlyph({ h, loading }: { h: ItemHealth | undefined; loading: boolean }) {
+  if (!h) return <Text dimColor>{loading ? '…' : ' '}</Text>;
+  const { glyph, color, dim } = HEALTH_GLYPH[h.state];
+  return <Text color={color} dimColor={dim}>{glyph}</Text>;
+}
+
+/** The selected connection's Plaid-side health in full: the state, then the raw
+ *  timestamps behind it. Prefixed "Plaid ↔ bank" so it can't be read as another
+ *  view of the sync column two positions to its left. */
+function HealthDetail({ h, loading }: { h: ItemHealth | undefined; loading: boolean }) {
+  if (!h) return <Text dimColor>Plaid ↔ bank: {loading ? 'checking with Plaid…' : 'press [h] to check with Plaid'}</Text>;
+  const { color, dim } = HEALTH_GLYPH[h.state];
+  const detail = [
+    h.lastSuccessfulUpdate !== null ? `last success ${fmtSyncedAt(h.lastSuccessfulUpdate)}` : null,
+    h.lastFailedUpdate !== null ? `last failure ${fmtSyncedAt(h.lastFailedUpdate)}` : null,
+    h.errorCode,
+    // Worth calling out: no amount of syncing will refresh an item in this mode.
+    h.updateType === 'user_present_required' ? 'updates only while you are in Plaid Link' : null,
+  ].filter(Boolean).join('  ·  ');
+  return (
+    <Text dimColor>
+      Plaid ↔ bank: <Text color={color} dimColor={dim}>{describeItemHealth(h)}</Text>
+      {detail && `  ·  ${detail}`}
+    </Text>
+  );
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
@@ -202,6 +244,11 @@ export function Accounts({ onNavigate, isActive, showHints }: { onNavigate: (s: 
   // string: the waiting step carries a deadline, so re-rendering it on a timer
   // turns it into a live countdown.
   const [linksMode, setLinksMode] = useState<'list' | 'confirm-refresh' | 'confirm-delete-cursor'>('list');
+  // Plaid's own health per item (core/item-health.ts), keyed by item_id. Fetched
+  // only while the Links view is open — it costs a round trip to Plaid per
+  // connection, and nothing outside this view shows it.
+  const [itemHealth, setItemHealth] = useState<Record<string, ItemHealth>>({});
+  const [healthLoading, setHealthLoading] = useState(false);
   const [refreshProgress, setRefreshProgress] = useState<RefreshProgress | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
   const [, setRefreshTick] = useState(0);
@@ -288,6 +335,28 @@ export function Accounts({ onNavigate, isActive, showHints }: { onNavigate: (s: 
     return accts;
   }
   useEffect(() => { void loadAccounts(); }, [refreshKey]);
+
+  /** Ask Plaid how each connection is doing. Per-item failures come back inside
+   *  the row (state 'unavailable'), so this never rejects in practice. */
+  async function loadItemHealth(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    setHealthLoading(true);
+    try {
+      const rows = await getAllItemHealth(ids);
+      setItemHealth(Object.fromEntries(rows.map((r) => [r.itemId, r])));
+    } finally {
+      setHealthLoading(false);
+    }
+  }
+  // Fetch on entering the Links view and whenever the connection set changes.
+  // Keyed on the joined ids rather than the array: loadAccounts replaces
+  // linkedItems on every refresh, which would re-fire this on every sync.
+  const itemHealthKey = linkedItems.map((i) => i.item_id).join(',');
+  useEffect(() => {
+    if (mainView !== 'links' || itemHealthKey === '') return;
+    void loadItemHealth(itemHealthKey.split(','));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mainView, itemHealthKey]);
   useEffect(() => { void getImports().then(setImports); }, [refreshKey]);
   // Targets are loaded on mount, not just partway through the import wizard:
   // the move-import picker on the Add Data landing needs them too.
@@ -850,6 +919,12 @@ export function Accounts({ onNavigate, isActive, showHints }: { onNavigate: (s: 
         setLinksMode('confirm-delete-cursor');
         return;
       }
+      // Re-read Plaid's item status. Unconfirmed and unthrottled: /item/get is
+      // free and unmetered, unlike [r] refresh.
+      if (input === 'h' && !healthLoading) {
+        void loadItemHealth(linkedItems.map((i) => i.item_id));
+        return;
+      }
       if (input === 's' && syncStatus !== 'syncing') { forceSync(); return; }
       return;
     }
@@ -1099,7 +1174,7 @@ export function Accounts({ onNavigate, isActive, showHints }: { onNavigate: (s: 
             : mainView === 'links' && refreshProgress
             ? 'Esc stop checking'
             : mainView === 'links'
-            ? '↑↓ select  ·  [u] update link  ·  [r] refresh  ·  [s] sync'
+            ? '↑↓ select  ·  [u] update link  ·  [r] refresh  ·  [h] check Plaid  ·  [s] sync'
             : mainView === 'dupes'
             ? '↑↓ select  ·  [x] delete CSV copy  ·  [X] delete all'
             : ''}
@@ -1258,11 +1333,24 @@ export function Accounts({ onNavigate, isActive, showHints }: { onNavigate: (s: 
                         ? <Text>synced <Text color={isSelected ? C_POSITIVE : undefined}>{fmtSyncedAt(item.last_synced_at)}</Text></Text>
                         : <Text color={C_WARNING}>never synced</Text>}
                     </Text>
+                    {/* Plaid's own extraction status — a different question from
+                        the column before it, which is only whether *our* last
+                        /transactions/sync succeeded. One glyph per row keeps the
+                        line inside a narrow terminal; the selected connection's
+                        full reading is spelled out below the list. */}
+                    <HealthGlyph h={itemHealth[item.item_id]} loading={healthLoading} />
                     {/* No cursor means the next sync re-downloads the item's whole history. */}
                     {!item.hasCursor && !item.awaitingFirstSync && <Text dimColor>· sync cursor cleared</Text>}
                   </SelectableRow>
                 );
               })}
+
+              {/* The selected row's Plaid-side reading, spelled out. Its own line
+                  because the interesting cases (a standing item error, a stale
+                  extraction) need words and timestamps, not a glyph. */}
+              <Box marginTop={1}>
+                <HealthDetail h={selectedItem ? itemHealth[selectedItem.item_id] : undefined} loading={healthLoading} />
+              </Box>
 
               <Box marginTop={1}><Divider /></Box>
               <Text dimColor>
