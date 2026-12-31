@@ -9,7 +9,10 @@ name: Monthly sync
 #      Settle up code, so it can also be sent upstream as-is. Versions
 #      published in the last 3 days are left for next month.
 #   3. Merge that branch (or dev, if there was nothing to fix) into
-#      monthly/<date>, a branch from main, and open a PR into main.
+#      monthly/<date>, a branch from main. Then merge upstream main too. Tom
+#      never merges main back into dev, so his dev -> main release merges
+#      (and the release tags on them) only reach the fork this way. They
+#      normally change no files. Open a PR into main.
 #   4. Start CI on monthly/<date>. PRs opened with GITHUB_TOKEN don't start
 #      pull_request runs, but workflow_dispatch is exempt. ci.yml's dispatch
 #      trigger is a fork-only addition for this.
@@ -56,10 +59,18 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Fetch upstream dev and name this run's branches
+      - name: Fetch upstream dev and main, and name this run's branches
         run: |
           git remote add upstream https://github.com/tomfunk/fungible.git
-          git fetch --no-tags upstream dev
+          git fetch --no-tags upstream dev main
+          # Upstream's release tags as "<commit> <tag>". They aren't fetched,
+          # because 13 of the fork's own v* tags reuse upstream's names.
+          git ls-remote --tags upstream 'v*' | awk '
+            { name = $2; sub("^refs/tags/", "", name) }
+            name ~ /\^\{\}$/ { sub(/\^\{\}$/, "", name); peeled[name] = $1; next }
+            { plain[name] = $1 }
+            END { for (n in plain) print ((n in peeled) ? peeled[n] : plain[n]), n }
+          ' > "$RUNNER_TEMP/upstream-tags.txt"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           DAY=$(date -u +%Y-%m-%d)
@@ -75,25 +86,27 @@ jobs:
             echo "::error::The fork's dev has commits upstream dev doesn't. dev must stay a pure mirror of upstream/dev. Fix it by hand, then re-run."
             exit 1
           fi
-          BASE=$(git merge-base origin/main upstream/dev)
-          WF=$(git diff --name-only "$BASE" upstream/dev -- .github/workflows)
+          WF=$(for ref in upstream/dev upstream/main; do
+            git diff --name-only "$(git merge-base origin/main "$ref")" "$ref" -- .github/workflows
+          done | sort -u)
           if [ -n "$WF" ]; then
             {
               echo "## Monthly sync stopped: upstream changed workflow files"
               echo
-              echo "GITHUB_TOKEN can't push commits that change \`.github/workflows/\`. Changed upstream since main last merged dev:"
+              echo "GITHUB_TOKEN can't push commits that change \`.github/workflows/\`. Changed upstream since main last merged upstream dev and main:"
               echo
               echo "$WF" | sed 's/^/- `/; s/$/`/'
               echo
-              echo "Sync dev and merge it into main by hand, then run this workflow again for the audit fix and PR:"
+              echo "Sync dev and merge both into main by hand, then run this workflow again for the audit fix and PR:"
               echo
               echo '```'
               echo 'git fetch upstream && git switch dev && git merge --ff-only upstream/dev && git push origin dev'
-              echo 'git switch main && git merge dev && npm ci && npm run typecheck && npm test && git push'
+              echo 'git switch main && git merge dev && git merge upstream/main'
+              echo 'npm ci && npm run typecheck && npm test && git push'
               echo 'gh workflow run monthly-sync.yml'
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Upstream changed workflow files since main last merged dev. The run summary has the manual steps."
+            echo "::error::Upstream changed workflow files since main last merged upstream dev and main. The run summary has the manual steps."
             exit 1
           fi
 
@@ -138,25 +151,60 @@ jobs:
             MSG="Merge upstream dev into main (monthly sync $DAY)"
           fi
           git switch -c "$MONTHLY" origin/main
-          if git merge-base --is-ancestor "$SRC" HEAD; then
+          CONFLICT=false
+          MAIN_MERGED=false
+          MAIN_CONFLICT=false
+          if ! git merge-base --is-ancestor "$SRC" HEAD; then
+            if ! git merge --no-ff -q "$SRC" -m "$MSG"; then
+              git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+              git merge --abort
+              CONFLICT=true
+            fi
+          fi
+          # Tom's main, after dev. Its release merges normally change no files.
+          if [ "$CONFLICT" = false ] && ! git merge-base --is-ancestor upstream/main HEAD; then
+            REL_TAGS=$(while read -r sha tag; do
+              if git merge-base --is-ancestor "$sha" upstream/main && ! git merge-base --is-ancestor "$sha" origin/main; then
+                echo "$tag"
+              fi
+            done < "$RUNNER_TEMP/upstream-tags.txt" | sort -V | paste -sd' ' -)
+            echo "REL_TAGS=$REL_TAGS" >> "$GITHUB_ENV"
+            if git merge --no-ff -q upstream/main -m "Merge upstream main into main: Tom's releases ${REL_TAGS:-(untagged)} (monthly sync $DAY)"; then
+              MAIN_MERGED=true
+              git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/main-files.txt"
+            else
+              git diff --name-only --diff-filter=U > "$RUNNER_TEMP/main-conflicts.txt"
+              git merge --abort
+              MAIN_CONFLICT=true
+              echo "::warning::Merging upstream main conflicts. Tom committed to main directly; see the PR description or run summary."
+            fi
+          fi
+          {
+            echo "CONFLICT=$CONFLICT"
+            echo "MAIN_MERGED=$MAIN_MERGED"
+            echo "MAIN_CONFLICT=$MAIN_CONFLICT"
+          } >> "$GITHUB_ENV"
+          if [ "$CONFLICT" = false ] && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
             echo "NOTHING=true" >> "$GITHUB_ENV"
-            echo "Nothing new upstream and no changes from \`npm audit fix\`, so no PR this month." >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "Nothing new upstream and no changes from \`npm audit fix\`, so no PR this month."
+              if [ "$MAIN_CONFLICT" = true ]; then
+                echo
+                echo "Merging upstream \`main\` conflicts in these files, so do it by hand (\`git fetch upstream && git switch main && git merge upstream/main\`):"
+                echo
+                sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/main-conflicts.txt"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "NOTHING=false" >> "$GITHUB_ENV"
-          if git merge --no-ff -q "$SRC" -m "$MSG"; then
-            echo "CONFLICT=false" >> "$GITHUB_ENV"
+          if [ "$CONFLICT" = false ]; then
             echo "HEAD_BRANCH=$MONTHLY" >> "$GITHUB_ENV"
-          else
-            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
-            git merge --abort
-            echo "CONFLICT=true" >> "$GITHUB_ENV"
+          elif [ "$AUDIT_CHANGED" = true ]; then
             # A PR from the branch itself shows the conflicts on GitHub.
-            if [ "$AUDIT_CHANGED" = true ]; then
-              echo "HEAD_BRANCH=$DEPS" >> "$GITHUB_ENV"
-            else
-              echo "HEAD_BRANCH=dev" >> "$GITHUB_ENV"
-            fi
+            echo "HEAD_BRANCH=$DEPS" >> "$GITHUB_ENV"
+          else
+            echo "HEAD_BRANCH=dev" >> "$GITHUB_ENV"
           fi
 
       - name: Write the PR description
@@ -189,6 +237,27 @@ jobs:
                   echo "- \`$sha\` $subject"
                 fi
               done
+            fi
+            if [ "$MAIN_MERGED" = true ]; then
+              echo
+              echo "### Upstream releases"
+              echo
+              if [ -s "$RUNNER_TEMP/main-files.txt" ]; then
+                echo "Tom's \`main\` is merged in too (${REL_TAGS:-no new tags}). It has changes that aren't on \`dev\`, so look at these:"
+                echo
+                sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/main-files.txt"
+              else
+                echo "Tom's \`main\` is merged in too. Its release merges change no files. They bring his release tags into \`main\`'s history: ${REL_TAGS:-none new}."
+              fi
+            elif [ "$MAIN_CONFLICT" = true ]; then
+              echo
+              echo "### Upstream releases"
+              echo
+              echo "Merging Tom's \`main\` conflicts, so it isn't in this PR. He committed to \`main\` directly. Conflicting files:"
+              echo
+              sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/main-conflicts.txt"
+              echo
+              echo "After merging this PR: \`git fetch upstream && git switch main && git pull && git merge upstream/main\`"
             fi
             echo
             echo "### npm audit fix"
