@@ -19,7 +19,9 @@ name: Monthly sync
 # summary lists the commands to do that part by hand.
 on:
   schedule:
-    - cron: '0 13 1 * *' # 13:00 UTC on the 1st
+    # 18:00 UTC on the 1st: noon MDT. GitHub schedules ignore daylight saving
+    # time, so from November to March this is 11:00 a.m. MST.
+    - cron: '0 18 1 * *'
   workflow_dispatch:
     inputs:
       dry_run:
