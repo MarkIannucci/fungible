@@ -6,7 +6,8 @@ name: Monthly sync
 # On the 1st of each month:
 #   1. Fast-forward the fork's dev to upstream dev. dev stays a pure mirror.
 #   2. Run `npm audit fix` on deps/audit-<date>, a branch from dev. It has no
-#      Settle up code, so it can also be sent upstream as-is.
+#      Settle up code, so it can also be sent upstream as-is. Versions
+#      published in the last 3 days are left for next month.
 #   3. Merge that branch (or dev, if there was nothing to fix) into
 #      monthly/<date>, a branch from main, and open a PR into main.
 #   4. Start CI on monthly/<date>. PRs opened with GITHUB_TOKEN don't start
@@ -104,7 +105,16 @@ jobs:
         run: |
           git switch -c "$DEPS" upstream/dev
           npm audit --package-lock-only --json > "$RUNNER_TEMP/before.json" || true
-          npm audit fix --package-lock-only --no-fund > "$RUNNER_TEMP/fix.log" 2>&1 || true
+          # Cooldown: ignore versions published in the last 3 days, since a
+          # compromised release is usually caught and pulled soon after it's out.
+          CUTOFF=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          npm audit fix --package-lock-only --no-fund --before="$CUTOFF" > "$RUNNER_TEMP/fix.log" 2>&1 || true
+          # npm exits 1 whenever an advisory is left over, so look for a real
+          # error. The cooldown causes one if dev needs a version newer than it.
+          if grep -q '^npm error code' "$RUNNER_TEMP/fix.log"; then
+            grep '^npm error' "$RUNNER_TEMP/fix.log"
+            echo "::warning::npm audit fix failed, so it fixed nothing. This step's log has the error."
+          fi
           npm audit --package-lock-only --json > "$RUNNER_TEMP/after.json" || true
           npm audit --package-lock-only > "$RUNNER_TEMP/after.txt" 2>&1 || true
           if git diff --quiet -- package.json package-lock.json; then
@@ -112,7 +122,7 @@ jobs:
           else
             git add package.json package-lock.json
             git commit -q -m "chore(deps): npm audit fix" \
-              -m "Applied by the fork's monthly sync on $DAY with \`npm audit fix --package-lock-only\`. No forced major upgrades."
+              -m "Applied by the fork's monthly sync on $DAY with \`npm audit fix --package-lock-only --before=$CUTOFF\`, which skips versions published in the 3 days before. No forced major upgrades."
             echo "AUDIT_CHANGED=true" >> "$GITHUB_ENV"
           fi
 
@@ -128,7 +138,7 @@ jobs:
           git switch -c "$MONTHLY" origin/main
           if git merge-base --is-ancestor "$SRC" HEAD; then
             echo "NOTHING=true" >> "$GITHUB_ENV"
-            echo "Nothing new upstream and nothing for \`npm audit fix\` to change, so no PR this month." >> "$GITHUB_STEP_SUMMARY"
+            echo "Nothing new upstream and no changes from \`npm audit fix\`, so no PR this month." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "NOTHING=false" >> "$GITHUB_ENV"
@@ -192,12 +202,18 @@ jobs:
               echo '```'
               echo "gh pr create -R tomfunk/fungible --base dev --head ${GITHUB_REPOSITORY_OWNER}:$DEPS"
               echo '```'
+            elif grep -q '^npm error code' "$RUNNER_TEMP/fix.log"; then
+              echo "\`npm audit fix\` failed, so it fixed nothing. Open advisories: ${AFTER:-unknown}."
+              echo
+              echo '```'
+              grep '^npm error' "$RUNNER_TEMP/fix.log" | head -n 20
+              echo '```'
             else
               echo "Nothing for \`npm audit fix\` to change. Open advisories: ${AFTER:-unknown}."
             fi
             if [ -s "$RUNNER_TEMP/after.txt" ] && ! grep -q "found 0 vulnerabilities" "$RUNNER_TEMP/after.txt"; then
               echo
-              echo "<details><summary>Advisories npm audit fix couldn't fix</summary>"
+              echo "<details><summary>Advisories still open (no fix, or the fix is under 3 days old)</summary>"
               echo
               echo '```'
               head -n 150 "$RUNNER_TEMP/after.txt"
