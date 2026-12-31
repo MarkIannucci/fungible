@@ -1,0 +1,276 @@
+name: Monthly sync
+
+# Fork-only workflow (MarkIannucci/fungible). Upstream never has this file, so
+# it can't conflict when dev is merged into main.
+#
+# On the 1st of each month:
+#   1. Fast-forward the fork's dev to upstream dev. dev stays a pure mirror.
+#   2. Run `npm audit fix` on deps/audit-<date>, a branch from dev. It has no
+#      Settle up code, so it can also be sent upstream as-is.
+#   3. Merge that branch (or dev, if there was nothing to fix) into
+#      monthly/<date>, a branch from main, and open a PR into main.
+#   4. Start CI on monthly/<date>. PRs opened with GITHUB_TOKEN don't start
+#      pull_request runs, but workflow_dispatch is exempt. ci.yml's dispatch
+#      trigger is a fork-only addition for this.
+#
+# GITHUB_TOKEN can't push commits that change .github/workflows/. In a month
+# when upstream changed a workflow file, the job stops early, and the run
+# summary lists the commands to do that part by hand.
+on:
+  schedule:
+    - cron: '0 13 1 * *' # 13:00 UTC on the 1st
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Do everything except push, open the PR and start CI
+        type: boolean
+        default: false
+
+concurrency:
+  group: monthly-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write # push dev and this run's branches
+  pull-requests: write # open the PR
+  actions: write # start ci.yml
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      DRY_RUN: ${{ inputs.dry_run == true }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # The push steps pass the token themselves, so nothing else in the
+          # job (npm included) can read it from git config.
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch upstream dev and name this run's branches
+        run: |
+          git remote add upstream https://github.com/tomfunk/fungible.git
+          git fetch --no-tags upstream dev
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          DAY=$(date -u +%Y-%m-%d)
+          {
+            echo "DAY=$DAY"
+            echo "MONTHLY=monthly/$DAY"
+            echo "DEPS=deps/audit-$DAY"
+          } >> "$GITHUB_ENV"
+
+      - name: Check dev is still a mirror and upstream left workflow files alone
+        run: |
+          if ! git merge-base --is-ancestor origin/dev upstream/dev; then
+            echo "::error::The fork's dev has commits upstream dev doesn't. dev must stay a pure mirror of upstream/dev. Fix it by hand, then re-run."
+            exit 1
+          fi
+          BASE=$(git merge-base origin/main upstream/dev)
+          WF=$(git diff --name-only "$BASE" upstream/dev -- .github/workflows)
+          if [ -n "$WF" ]; then
+            {
+              echo "## Monthly sync stopped: upstream changed workflow files"
+              echo
+              echo "GITHUB_TOKEN can't push commits that change \`.github/workflows/\`. Changed upstream since main last merged dev:"
+              echo
+              echo "$WF" | sed 's/^/- `/; s/$/`/'
+              echo
+              echo "Sync dev and merge it into main by hand, then run this workflow again for the audit fix and PR:"
+              echo
+              echo '```'
+              echo 'git fetch upstream && git switch dev && git merge --ff-only upstream/dev && git push origin dev'
+              echo 'git switch main && git merge dev && npm ci && npm run typecheck && npm test && git push'
+              echo 'gh workflow run monthly-sync.yml'
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Upstream changed workflow files since main last merged dev. The run summary has the manual steps."
+            exit 1
+          fi
+
+      - name: Fast-forward the fork's dev to upstream dev
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" upstream/dev:refs/heads/dev
+
+      - name: Run npm audit fix on a branch from dev
+        run: |
+          git switch -c "$DEPS" upstream/dev
+          npm audit --package-lock-only --json > "$RUNNER_TEMP/before.json" || true
+          npm audit fix --package-lock-only --no-fund > "$RUNNER_TEMP/fix.log" 2>&1 || true
+          npm audit --package-lock-only --json > "$RUNNER_TEMP/after.json" || true
+          npm audit --package-lock-only > "$RUNNER_TEMP/after.txt" 2>&1 || true
+          if git diff --quiet -- package.json package-lock.json; then
+            echo "AUDIT_CHANGED=false" >> "$GITHUB_ENV"
+          else
+            git add package.json package-lock.json
+            git commit -q -m "chore(deps): npm audit fix" \
+              -m "Applied by the fork's monthly sync on $DAY with \`npm audit fix --package-lock-only\`. No forced major upgrades."
+            echo "AUDIT_CHANGED=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Merge into a branch from main
+        run: |
+          if [ "$AUDIT_CHANGED" = true ]; then
+            SRC="$DEPS"
+            MSG="Merge upstream dev and npm audit fix into main (monthly sync $DAY)"
+          else
+            SRC=upstream/dev
+            MSG="Merge upstream dev into main (monthly sync $DAY)"
+          fi
+          git switch -c "$MONTHLY" origin/main
+          if git merge-base --is-ancestor "$SRC" HEAD; then
+            echo "NOTHING=true" >> "$GITHUB_ENV"
+            echo "Nothing new upstream and nothing for \`npm audit fix\` to change, so no PR this month." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "NOTHING=false" >> "$GITHUB_ENV"
+          if git merge --no-ff -q "$SRC" -m "$MSG"; then
+            echo "CONFLICT=false" >> "$GITHUB_ENV"
+            echo "HEAD_BRANCH=$MONTHLY" >> "$GITHUB_ENV"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+            echo "CONFLICT=true" >> "$GITHUB_ENV"
+            # A PR from the branch itself shows the conflicts on GitHub.
+            if [ "$AUDIT_CHANGED" = true ]; then
+              echo "HEAD_BRANCH=$DEPS" >> "$GITHUB_ENV"
+            else
+              echo "HEAD_BRANCH=dev" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Write the PR description
+        if: env.NOTHING == 'false'
+        run: |
+          counts() {
+            jq -r '.metadata.vulnerabilities // empty | "\(.critical) critical, \(.high) high, \(.moderate) moderate, \(.low) low"' "$1" 2>/dev/null || true
+          }
+          BEFORE=$(counts "$RUNNER_TEMP/before.json")
+          AFTER=$(counts "$RUNNER_TEMP/after.json")
+          N=$(git rev-list --first-parent --count origin/main..upstream/dev)
+          # Upstream PR numbers go in code font. A plain #343 would link to the
+          # fork, and tomfunk/fungible#343 would add a backlink on Tom's PR.
+          re='^Merge pull request #([0-9]+)'
+          {
+            echo "Monthly sync for $DAY."
+            echo
+            echo "### Upstream"
+            echo
+            if [ "$N" -eq 0 ]; then
+              echo "Nothing new on upstream \`dev\`."
+            else
+              echo "$N new on upstream \`dev\`:"
+              echo
+              git log --first-parent --format='%h %s' origin/main..upstream/dev | while read -r sha subject; do
+                if [[ $subject =~ $re ]]; then
+                  title=$(git log -1 --format=%b "$sha" | sed -n '/[^[:space:]]/{p;q}')
+                  echo "- \`#${BASH_REMATCH[1]}\` ${title:-$subject}"
+                else
+                  echo "- \`$sha\` $subject"
+                fi
+              done
+            fi
+            echo
+            echo "### npm audit fix"
+            echo
+            if [ "$AUDIT_CHANGED" = true ]; then
+              echo "Committed on \`$DEPS\`, a branch from \`dev\` with no Settle up code."
+              echo
+              echo "- Before: ${BEFORE:-unknown}"
+              echo "- After: ${AFTER:-unknown}"
+              echo
+              echo "To send it upstream:"
+              echo
+              echo '```'
+              echo "gh pr create -R tomfunk/fungible --base dev --head ${GITHUB_REPOSITORY_OWNER}:$DEPS"
+              echo '```'
+            else
+              echo "Nothing for \`npm audit fix\` to change. Open advisories: ${AFTER:-unknown}."
+            fi
+            if [ -s "$RUNNER_TEMP/after.txt" ] && ! grep -q "found 0 vulnerabilities" "$RUNNER_TEMP/after.txt"; then
+              echo
+              echo "<details><summary>Advisories npm audit fix couldn't fix</summary>"
+              echo
+              echo '```'
+              head -n 150 "$RUNNER_TEMP/after.txt"
+              echo '```'
+              echo
+              echo "</details>"
+            fi
+            echo
+            if [ "$CONFLICT" = true ]; then
+              echo "### Conflicts"
+              echo
+              echo "Merging into \`main\` conflicts in:"
+              echo
+              sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/conflicts.txt"
+              echo
+              echo "Resolve it locally. Settle up adds no dependencies, so if \`package.json\` or \`package-lock.json\` conflict, take the incoming side of both:"
+              echo
+              echo '```'
+              echo "git fetch origin && git switch main && git merge origin/$HEAD_BRANCH"
+              echo "git checkout --theirs package.json package-lock.json && git add package.json package-lock.json"
+              echo "npm ci && npm run typecheck && npm test"
+              echo "git commit && git push"
+              echo '```'
+              echo
+              echo "Pushing \`main\` marks this PR as merged. CI wasn't started, because there's no merged result to test."
+            else
+              echo "### Checks"
+              echo
+              echo "The workflow started CI on this branch, since PRs it opens don't start CI on their own. It tests exactly what \`main\` becomes."
+              echo
+              echo "Merge with **Create a merge commit**."
+            fi
+          } > "$RUNNER_TEMP/body.md"
+
+      - name: Show the PR description (dry run)
+        if: env.NOTHING == 'false' && env.DRY_RUN == 'true'
+        run: |
+          {
+            echo "## Dry run: PR from \`$HEAD_BRANCH\` into \`main\`"
+            echo
+            cat "$RUNNER_TEMP/body.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push this run's branches
+        if: env.NOTHING == 'false' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REFS=()
+          if [ "$AUDIT_CHANGED" = true ]; then REFS+=("refs/heads/$DEPS:refs/heads/$DEPS"); fi
+          if [ "$CONFLICT" = false ]; then REFS+=("refs/heads/$MONTHLY:refs/heads/$MONTHLY"); fi
+          if [ ${#REFS[@]} -gt 0 ]; then
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${REFS[@]}"
+          fi
+
+      - name: Open the PR into main
+        if: env.NOTHING == 'false' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="Monthly sync $DAY"
+          if [ "$CONFLICT" = true ]; then TITLE="$TITLE (conflicts)"; fi
+          EXISTING=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$HEAD_BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [ -n "$EXISTING" ]; then
+            gh pr comment "$EXISTING" --body-file "$RUNNER_TEMP/body.md"
+            URL="$EXISTING"
+          else
+            URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$HEAD_BRANCH" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md")
+          fi
+          echo "PR: $URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start CI on the PR branch
+        if: env.NOTHING == 'false' && env.DRY_RUN != 'true' && env.CONFLICT == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$MONTHLY"

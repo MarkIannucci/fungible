@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  # Fork-only (MarkIannucci/fungible): lets monthly-sync.yml start CI on the PR
+  # branch it opens, because PRs opened with GITHUB_TOKEN don't trigger
+  # pull_request runs. Kept first so upstream additions below don't conflict.
+  workflow_dispatch:
   push:
     branches: [main, dev]
   pull_request:
